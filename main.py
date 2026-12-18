@@ -5,11 +5,14 @@ import subprocess
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urljoin
 
 import requests
+
+from prefilter import Segment, prefilter
 
 # Configure logging
 logging.basicConfig(
@@ -28,48 +31,48 @@ class M3U8Processor:
         max_workers: int,
         headers: dict,
         retries: int,
+        filter_ads: bool = True,
     ):
         self.m3u8_url = m3u8_url
-        self.output_file = Path(output_file).resolve()
+        self.output_file = Path(output_file).absolute()
         self.max_workers = max_workers
         self.headers = headers
         self.retries = retries
-        self.ts_urls: list[str] = []
-        self.downloaded_segments: list[Path] = []
+        self.filter_ads = filter_ads
+        self.segments: list[Segment] = []
+        self.ads: list[Segment] = []
 
     def run(self) -> bool:
-        """Main execution flow."""
-        self.downloaded_segments.clear()
+        self.ads = []
         with TemporaryDirectory(
             prefix="m3u8_temp_workspace-", dir=Path.cwd()
         ) as temp_dir:
             self.temp_dir = Path(temp_dir)
-            logger.info(f"Created temporary workspace: {self.temp_dir}")
-
-            try:
-                self._parse_playlist()
-            except (requests.RequestException, ValueError) as error:
-                logger.error(f"Failed to fetch/parse m3u8: {error}")
-                return False
-
-            if not self.ts_urls:
+            self._parse_playlist()
+            if not self.segments:
                 logger.error("No media segments found in the playlist.")
                 return False
 
-            self._download_all_segments()
-            if not self.downloaded_segments:
-                logger.error("No segments downloaded. Aborting.")
-                return False
+            detection = prefilter(self.segments) if self.filter_ads else None
+            if detection:
+                fps, self.ads = detection
+                logger.info("Detected main FPS: %.3f", float(fps))
+                self._report_ads()
 
-            valid_segments = self._filter_ads()
-            if not valid_segments:
-                logger.error("No valid segments left after filtering. Aborting.")
+            excluded = {s.index for s in self.ads}
+            selected = [s for s in self.segments if s.index not in excluded]
+            paths = self._download_all_segments(selected)
+            if not paths:
                 return False
+            if self.filter_ads and not detection:
+                paths = self._filter_ads(selected, paths)
+                self._report_ads()
+            return self._concatenate_video(paths)
 
-            if not self._concatenate_video(valid_segments):
-                return False
-            logger.info("All done!")
-            return True
+    def _report_ads(self):
+        logger.info(
+            "Filtered %d ad segments (%s)", len(self.ads), removed_time(self.ads)
+        )
 
     def _parse_playlist(self):
         """Follows master playlists and extracts URLs from the media playlist."""
@@ -91,7 +94,9 @@ class M3U8Processor:
                 raise ValueError(f"Invalid HLS playlist: {response.url}")
 
             variants: list[tuple[int, str]] = []
-            segments: list[str] = []
+            segments: list[Segment] = []
+            duration = None
+            group = 0
             bandwidth = None
             for line in lines[1:]:
                 line = line.strip()
@@ -102,10 +107,22 @@ class M3U8Processor:
                         )
                     )
                     bandwidth = int(attributes.get("BANDWIDTH", "0"))
+                elif line == "#EXT-X-DISCONTINUITY":
+                    group += 1
+                elif line.startswith("#EXTINF:"):
+                    value = line.partition(":")[2].partition(",")[0].strip()
+                    duration = (
+                        Fraction(value)
+                        if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", value)
+                        else None
+                    )
                 elif line and not line.startswith("#"):
                     entry_url = urljoin(response.url, line)
                     if bandwidth is None:
-                        segments.append(entry_url)
+                        segments.append(
+                            Segment(len(segments), entry_url, duration, group)
+                        )
+                        duration = None
                     else:
                         variants.append((bandwidth, entry_url))
                         bandwidth = None
@@ -113,7 +130,7 @@ class M3U8Processor:
             if variants:
                 _, url = max(variants, key=lambda variant: variant[0])
             else:
-                self.ts_urls = segments
+                self.segments = segments
                 logger.info(f"Found {len(segments)} segments.")
                 return
 
@@ -131,8 +148,10 @@ class M3U8Processor:
                 with filepath.open("wb") as f:
                     for chunk in response.iter_content(chunk_size=8192):
                         f.write(chunk)
+                if not filepath.stat().st_size:
+                    raise ValueError("Empty segment")
                 return filepath
-            except Exception as e:  # noqa: BLE001
+            except (requests.RequestException, OSError, ValueError) as e:
                 if attempt < self.retries:
                     logger.warning(
                         f"Attempt {attempt + 1} failed for {filename}: {e}. Retrying..."
@@ -144,37 +163,27 @@ class M3U8Processor:
                     )
                     return None
 
-    def _download_all_segments(self):
-        """Downloads all segments concurrently."""
-        logger.info(f"Starting parallel download ({self.max_workers} concurrent)...")
-        failed_count = 0
-
+    def _download_all_segments(self, segments: list[Segment]) -> list[Path]:
+        total = len(segments)
+        paths = {}
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            future_to_url = {
-                executor.submit(self._download_segment, i, url): url
-                for i, url in enumerate(self.ts_urls)
+            futures = {
+                executor.submit(self._download_segment, s.index, s.url): s.index
+                for s in segments
             }
-
-            for completed, future in enumerate(as_completed(future_to_url), 1):
-                filepath = future.result()
-
-                # Simple progress indicator
+            for completed, future in enumerate(as_completed(futures), 1):
+                if path := future.result():
+                    paths[futures[future]] = path
                 print(
-                    f"Downloaded {completed}/{len(self.ts_urls)} segments...", end="\r"
+                    f"Downloading: {completed}/{total} ({completed / total:.1%})",
+                    end="\r",
+                    flush=True,
                 )
-
-                if filepath:
-                    self.downloaded_segments.append(filepath)
-                else:
-                    failed_count += 1
-
-        print()  # Clear the progress line
-        logger.info("Download phase complete.")
-        if failed_count:
-            logger.warning(f"{failed_count} segments failed to download.")
-
-        # Ensure correct chronological order
-        self.downloaded_segments.sort()
+        print(flush=True)
+        if len(paths) != total:
+            logger.error("%d segments failed. Aborting video.", total - len(paths))
+            return []
+        return [paths[s.index] for s in segments]
 
     def _get_video_signature(self, file_path: Path) -> str | None:
         """Uses ffprobe to extract resolution and framerate."""
@@ -192,39 +201,38 @@ class M3U8Processor:
         ]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            return result.stdout.strip()
-        except subprocess.CalledProcessError:
+            # MPEG-TS can report the same stream under both program and stream.
+            line = result.stdout.strip().partition("\n")[0]
+            width, height, rate = line.split(",")[:3]
+            if int(width) > 0 and int(height) > 0 and Fraction(rate) > 0:
+                return f"{width},{height},{rate}"
+            return None
+        except subprocess.CalledProcessError, ValueError, ZeroDivisionError:
             return None
 
-    def _filter_ads(self) -> list[Path]:
-        """Removes segments that don't match the main video signature."""
-        logger.info("Analyzing video signatures (Resolution + Framerate)...")
-
-        signatures = {}
-        for filepath in self.downloaded_segments:
-            sig = self._get_video_signature(filepath)
-            if sig:
-                signatures[filepath] = sig
-
-        if not signatures:
-            logger.error("Could not determine signature for any files.")
-            return []
-
-        # Assume the most common signature belongs to the main movie
-        main_signature = Counter(signatures.values()).most_common(1)[0][0]
-        logger.info(f"Main video signature detected as: {main_signature}")
-
-        valid_files = []
-        for filepath in self.downloaded_segments:
-            if signatures.get(filepath) == main_signature:
-                valid_files.append(filepath)
-            else:
-                logger.info(
-                    f"Removing injected ad: {filepath.name} (Signature: {signatures.get(filepath)})"
+    def _filter_ads(self, segments: list[Segment], paths: list[Path]) -> list[Path]:
+        logger.info("Analyzing video signatures (resolution + framerate)...")
+        signatures = []
+        for path in paths:
+            sig = self._get_video_signature(path)
+            if not sig:
+                logger.warning(
+                    "Unknown ffprobe signature for %s, keeping segment", path.name
                 )
-                filepath.unlink()  # Delete the ad segment
+            signatures.append(sig)
 
-        return valid_files
+        counts = Counter(sig for sig in signatures if sig)
+        if not counts:
+            return paths
+        main_signature = counts.most_common(1)[0][0]
+        logger.info("Main video signature: %s", main_signature)
+        kept = []
+        for segment, path, sig in zip(segments, paths, signatures, strict=True):
+            if sig and sig != main_signature:
+                self.ads.append(segment)
+            else:
+                kept.append(path)
+        return kept
 
     def _concatenate_video(self, valid_segments: list[Path]) -> bool:
         """Combines all valid .ts files into the final .mp4 using FFmpeg."""
@@ -238,45 +246,87 @@ class M3U8Processor:
                 # Pathlib name property extracts just the filename for FFmpeg
                 f.write(f"file '{filepath.name}'\n")
 
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            "concat.txt",
-            "-c",
-            "copy",
-            str(self.output_file),
-        ]
-
-        try:
+        with TemporaryDirectory(dir=self.output_file.parent) as staging:
+            staged = Path(staging) / self.output_file.name
             subprocess.run(
-                ffmpeg_cmd,
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    "concat.txt",
+                    "-c",
+                    "copy",
+                    str(staged),
+                ],
                 cwd=self.temp_dir,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.STDOUT,
                 check=True,
             )
-            logger.info(f"Success! File saved as {self.output_file}")
-            return True
-        except subprocess.CalledProcessError:
-            logger.error("FFmpeg failed to combine the files.")
-            return False
+            # Publish only successful merges so a rerun never skips partial output.
+            staged.replace(self.output_file)
+        return True
 
 
-if __name__ == "__main__":
+def removed_time(ads: list[Segment]) -> str:
+    if any(s.duration is None or s.duration <= 0 for s in ads):
+        return "duration unknown"
+    return f"{float(sum(s.duration for s in ads)):.2f}s"
+
+
+def read_jobs(
+    urls: list[str], source: Path | None, output: Path | None
+) -> list[tuple[str, Path]]:
+    if source is None and len(urls) == 1:
+        return [(urls[0], output or Path("cleaned_output.mp4"))]
+
+    entries = [(url, "") for url in urls]
+    if source:
+        for number, line in enumerate(
+            source.read_text(encoding="utf-8-sig").splitlines(), 1
+        ):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            url, _, name = line.partition("\t")
+            name = name.strip()
+            if (
+                not url.strip()
+                or "\t" in name
+                or (name and (Path(name).name != name or name == ".."))
+            ):
+                raise ValueError(f"Invalid URL or filename on line {number}")
+            entries.append((url.strip(), name))
+    if not entries:
+        raise ValueError("No URLs in input file")
+
+    directory = output or Path.cwd()
+    seen = set()
+    jobs = []
+    for i, (url, name) in enumerate(entries, 1):
+        path = directory / (name or f"{i:03d}.mp4")
+        if path in seen:
+            raise ValueError(f"Duplicate output filename: {path.name}")
+        seen.add(path)
+        jobs.append((url, path))
+    directory.mkdir(parents=True, exist_ok=True)
+    return jobs
+
+
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Download, clean, and combine m3u8 streams."
     )
-    parser.add_argument("url", help="The m3u8 playlist URL")
+    parser.add_argument("urls", nargs="*", help="The m3u8 playlist URL")
     parser.add_argument(
         "-o",
         "--output",
-        default="cleaned_output.mp4",
-        help="Output filename (e.g., movie.mp4)",
+        type=Path,
+        help="Single output file or batch directory",
     )
     parser.add_argument(
         "-w",
@@ -292,7 +342,27 @@ if __name__ == "__main__":
         default=3,
         help="Number of download retries for failed segments (default: 3)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "-i",
+        "--input",
+        type=Path,
+        help="UTF-8 list of URLs and optional tab-separated filenames",
+    )
+    parser.add_argument(
+        "--no-ad-filter",
+        action="store_true",
+        help="Skip playlist filtering and ffprobe",
+    )
+    args = parser.parse_intermixed_args(argv)
+    if bool(args.urls) == bool(args.input):
+        parser.error("Provide either URLs or --input")
+    if args.workers < 1 or args.retries < 0:
+        parser.error("Workers must be positive and retries nonnegative")
+    batch = args.input is not None or len(args.urls) > 1
+    try:
+        jobs = read_jobs(args.urls, args.input, args.output)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
 
     REQUEST_HEADERS = {
         "User-Agent": "mozilla/5.0 (x11; linux x86_64; rv:140.0) gecko/20100101 firefox/140.0",
@@ -307,11 +377,47 @@ if __name__ == "__main__":
         "TE": "trailers",
     }
 
-    processor = M3U8Processor(
-        m3u8_url=args.url,
-        output_file=args.output,
-        max_workers=args.workers,
-        headers=REQUEST_HEADERS,
-        retries=args.retries,
-    )
-    raise SystemExit(0 if processor.run() else 1)
+    completed = skipped = 0
+    ads = []
+    for index, (url, path) in enumerate(jobs, 1):
+        logger.info("[%d/%d] %s", index, len(jobs), path.name)
+        try:
+            if batch and path.is_file():
+                logger.info("Already exists, skipping")
+                skipped += 1
+                continue
+            processor = M3U8Processor(
+                url,
+                str(path),
+                args.workers,
+                REQUEST_HEADERS,
+                args.retries,
+                filter_ads=not args.no_ad_filter,
+            )
+            if processor.run():
+                completed += 1
+                ads.extend(processor.ads)
+                logger.info("Completed")
+            else:
+                logger.error("Failed: %s", path)
+        except (
+            OSError,
+            ValueError,
+            requests.RequestException,
+            subprocess.SubprocessError,
+        ) as error:
+            logger.error("Failed: %s (%s)", path, error)
+
+    failed = len(jobs) - completed - skipped
+    print("========== Download Summary ==========")
+    print(f"Total       {len(jobs)}")
+    print(f"Completed   {completed}")
+    print(f"Skipped     {skipped}")
+    print(f"Failed      {failed}")
+    print(f"Ads removed {len(ads)} segments ({removed_time(ads)})")
+    print("======================================")
+    return int(failed > 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
