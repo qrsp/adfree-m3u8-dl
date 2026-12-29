@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from main import M3U8Processor, main, read_jobs, removed_time
+from main import M3U8Processor, main, media_chunks, read_jobs, removed_time
 from prefilter import FRAME_RATES, Segment, matches_fps, prefilter
 
 
@@ -63,6 +63,33 @@ class PrefilterTests(unittest.TestCase):
         self.assertEqual(ads, segments[20:22])
 
 
+class MediaChunkTests(unittest.TestCase):
+    signature = b"\x89PNG\r\n\x1a\n"
+    end = b"\0\0\0\0IEND\xaeB\x60\x82"
+    video = (b"\x47" + bytes(187)) * 5
+
+    def test_plain_ts_unchanged(self):
+        chunks = [self.video[:3], self.video[3:], self.end]
+        self.assertEqual(b"".join(media_chunks(chunks)), b"".join(chunks))
+
+    def test_variable_png_size_and_split_boundaries(self):
+        for size in (161, 9000):
+            data = self.signature + bytes(size) + self.end + self.video
+            for step in (1, 13, 8192):
+                chunks = (data[i : i + step] for i in range(0, len(data), step))
+                self.assertEqual(b"".join(media_chunks(chunks)), self.video)
+
+    def test_bad_png_or_invalid_payload(self):
+        for suffix in (
+            self.video,
+            self.end,
+            self.end + self.video[:200],
+            self.end + b"\x47" + bytes(939),
+        ):
+            with self.assertRaises(ValueError):
+                list(media_chunks([self.signature + suffix]))
+
+
 class DownloadTests(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
@@ -91,6 +118,20 @@ class DownloadTests(unittest.TestCase):
         Path(cmd[-1]).write_bytes(
             b"".join((folder / line.split("'")[1]).read_bytes() for line in filenames)
         )
+
+    @patch("main.time.sleep")
+    def test_retry_png_without_video(self, sleep):
+        png = MediaChunkTests.signature + MediaChunkTests.end
+        self.get.side_effect = [
+            Mock(url="https://host/list", text="#EXTM3U\n#EXTINF:4,\na.png\n"),
+            Mock(iter_content=Mock(return_value=[png])),
+            Mock(iter_content=Mock(return_value=[png, MediaChunkTests.video])),
+        ]
+        self.assertEqual(
+            main(["https://host/list", "-o", str(self.output), "-r", "1"]), 0
+        )
+        sleep.assert_called_once()
+        self.assertEqual(self.output.read_bytes(), MediaChunkTests.video)
 
     def test_reference_playlist(self):
         # Original EXTINF durations, one line per discontinuity group.

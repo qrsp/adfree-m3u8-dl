@@ -23,6 +23,35 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def media_chunks(chunks):
+    """Skip a leading PNG only when followed by synchronized MPEG-TS packets."""
+    signature = b"\x89PNG\r\n\x1a\n"
+    end_marker = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+    packet_size = 188
+    chunks = iter(chunks)
+    buffer = bytearray()
+    for chunk in chunks:
+        buffer.extend(chunk)
+        if len(buffer) >= len(signature):
+            break
+    if buffer.startswith(signature):
+        # Keep enough overlap to recognize IEND split across HTTP chunks.
+        while (end := buffer.find(end_marker)) < 0:
+            del buffer[: 1 - len(end_marker)]
+            if (chunk := next(chunks, None)) is None:
+                raise ValueError("Missing PNG end marker")
+            buffer.extend(chunk)
+        del buffer[: end + len(end_marker)]
+        while len(buffer) < 3 * packet_size:
+            if (chunk := next(chunks, None)) is None:
+                raise ValueError("Missing or truncated MPEG-TS after PNG")
+            buffer.extend(chunk)
+        if buffer[: 3 * packet_size : packet_size] != b"\x47" * 3:
+            raise ValueError("Invalid MPEG-TS sync after PNG")
+    yield bytes(buffer)
+    yield from chunks
+
+
 class M3U8Processor:
     def __init__(
         self,
@@ -146,8 +175,7 @@ class M3U8Processor:
                 )
                 response.raise_for_status()
                 with filepath.open("wb") as f:
-                    for chunk in response.iter_content(chunk_size=8192):
-                        f.write(chunk)
+                    f.writelines(media_chunks(response.iter_content(chunk_size=8192)))
                 if not filepath.stat().st_size:
                     raise ValueError("Empty segment")
                 return filepath

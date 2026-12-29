@@ -3,6 +3,9 @@
 Download HLS playlists with MPEG-TS segments and combine each video into an MP4.
 Videos run in input order. Each video uses a pool of workers to download its
 segments, then finishes merging and cleaning up before the next video starts.
+If a segment starts with a PNG image, the downloader removes it after checking
+for three consecutive MPEG-TS packets immediately after the PNG end marker.
+Missing or invalid video data after a PNG triggers the usual segment retries.
 
 ## Setup
 
